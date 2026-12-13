@@ -5,8 +5,8 @@ from torchvision.utils import save_image
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from AdvAttack.base_main import build_resnet_detector
-from AdvAttack.attacks import fgsm_attack, ifgsm_attack, targeted_ifgsm_attack, IMAGENET_MEAN, IMAGENET_STD
+from base_main import build_resnet_detector
+from attacks import fgsm_attack, ifgsm_attack, targeted_ifgsm_attack, IMAGENET_MEAN, IMAGENET_STD
 
 
 def denormalize(tensor):

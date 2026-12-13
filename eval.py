@@ -6,8 +6,8 @@ from torchvision import datasets, transforms
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from AdvAttack.base_main import build_resnet_detector
-from AdvAttack.attacks import (
+from base_main import build_resnet_detector
+from attacks import (
     fgsm_attack,
     ifgsm_attack,
     targeted_ifgsm_attack,

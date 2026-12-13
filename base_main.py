@@ -1,13 +1,12 @@
 import torch
 import torch.nn as nn
 from torchvision import models
-from AdvAttack.training import get_dataloaders, run_training
+from training import get_dataloaders, run_training
 
 
 def build_resnet_detector(pretrained: bool = True, freeze_backbone: bool = False):
     """Loads ResNet-50 and replaces the final layer for binary classification."""
-    weights = models.ResNet50_Weights.DEFAULT if pretrained else None
-    model = models.resnet50(weights=weights)
+    model = models.resnet50(pretrained=pretrained)
 
     if freeze_backbone:
         for param in model.parameters():

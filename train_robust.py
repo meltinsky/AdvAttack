@@ -1,101 +1,146 @@
 import os
 import torch
-from torchvision import datasets, transforms
-from torchvision.utils import save_image
-from torch.utils.data import DataLoader
+import torch.nn as nn
 from tqdm import tqdm
 
-from AdvAttack.base_main import build_resnet_detector
-from AdvAttack.attacks import fgsm_attack, ifgsm_attack, targeted_ifgsm_attack, IMAGENET_MEAN, IMAGENET_STD
+from base_main import build_resnet_detector
+from training import get_dataloaders, validate
+from attacks import fgsm_attack, ifgsm_attack
 
 
-def denormalize(tensor):
-    """Converts normalized tensor back to [0, 1] range for saving as PNG."""
-    mean = torch.tensor(IMAGENET_MEAN, device=tensor.device).view(1, 3, 1, 1)
-    std = torch.tensor(IMAGENET_STD, device=tensor.device).view(1, 3, 1, 1)
-    return torch.clamp(tensor * std + mean, 0.0, 1.0)
+def set_bn_eval(module):
+    """Keep BatchNorm running_mean and running_var frozen during adversarial fine-tuning."""
+    if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
+        module.eval()
 
 
-def generate_dataset(
-    model_path="checkpoints/best_resnet_deepfake.pth",
-    source_dir="./data/archive/rvf10k",
-    output_dir="./data/poisoned_rvf10k",
-    split="valid",
-    eps=8 / 255,
-):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    # Load baseline trained model
-    model = build_resnet_detector(pretrained=False)
-    model.load_state_dict(torch.load(model_path, map_location=device))
-    model = model.to(device)
-    model.eval()
-
-    # Deterministic transform (no random flips/jitter when crafting dataset)
-    eval_transforms = transforms.Compose([
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-    ])
-
-    dataset = datasets.ImageFolder(
-        root=os.path.join(source_dir, split), transform=eval_transforms
-    )
-    loader = DataLoader(dataset, batch_size=32, shuffle=False, num_workers=4)
-
-    idx_to_class = {v: k for k, v in dataset.class_to_idx.items()}
-    for cls_name in idx_to_class.values():
-        os.makedirs(os.path.join(output_dir, split, cls_name), exist_ok=True)
-
+def train_one_epoch_adversarial(model, loader, criterion, optimizer, device, eps):
+    running_loss = 0.0
     clean_correct = 0
     adv_correct = 0
     total = 0
-    img_counter = 0
 
-    attack_names = ["fgsm", "ifgsm", "targeted_ifgsm"]
-
-    for batch_idx, (images, labels) in enumerate(tqdm(loader, desc=f"Attacking {split}")):
+    for batch_idx, (images, labels) in enumerate(
+        tqdm(loader, desc=f"Adv Train (eps={eps*255:.1f}/255)", leave=False)
+    ):
         images = images.to(device)
-        labels_float = labels.float().unsqueeze(1).to(device)
+        labels = labels.float().unsqueeze(1).to(device)
 
-        # 1. Check Clean Accuracy
-        with torch.no_grad():
-            clean_preds = (torch.sigmoid(model(images)) >= 0.5).float()
-            clean_correct += (clean_preds == labels_float).sum().item()
-
-        # 2. Rotate through the 3 attack types across batches
-        attack_type = attack_names[batch_idx % len(attack_names)]
-        if attack_type == "fgsm":
-            adv_images = fgsm_attack(model, images, labels_float, eps=eps)
-        elif attack_type == "ifgsm":
-            adv_images = ifgsm_attack(model, images, labels_float, eps=eps, alpha=2/255, steps=10)
+        # 1. Craft adversarial examples in eval mode
+        model.eval()
+        if batch_idx % 2 == 0:
+            adv_images = ifgsm_attack(model, images, labels, eps=eps, alpha=eps / 2.5, steps=5)
         else:
-            adv_images = targeted_ifgsm_attack(model, images, labels_float, eps=eps, alpha=2/255, steps=10)
+            adv_images = fgsm_attack(model, images, labels, eps=eps)
 
-        # 3. Check Adversarial Accuracy
-        with torch.no_grad():
-            adv_preds = (torch.sigmoid(model(adv_images)) >= 0.5).float()
-            adv_correct += (adv_preds == labels_float).sum().item()
+        # 2. Train weights while keeping BatchNorm stats stable
+        model.train()
+        model.apply(set_bn_eval)
+        optimizer.zero_grad()
 
+        clean_outputs = model(images)
+        adv_outputs = model(adv_images)
+
+        # Smooth targets (0.0 -> 0.05, 1.0 -> 0.95) to prevent extreme logit gradients
+        smooth_labels = labels * 0.9 + 0.05
+
+        loss = 0.5 * criterion(clean_outputs, smooth_labels) + 0.5 * criterion(adv_outputs, smooth_labels)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
+        optimizer.step()
+
+        running_loss += loss.item() * images.size(0)
+        clean_correct += ((torch.sigmoid(clean_outputs) >= 0.5).float() == labels).sum().item()
+        adv_correct += ((torch.sigmoid(adv_outputs) >= 0.5).float() == labels).sum().item()
         total += labels.size(0)
 
-        # 4. Save perturbed images as PNG (lossless, so JPEG compression doesn't destroy noise)
-        save_tensors = denormalize(adv_images)
-        for i in range(save_tensors.size(0)):
-            cls_name = idx_to_class[labels[i].item()]
-            filename = f"{img_counter:05d}_{attack_type}.png"
-            save_path = os.path.join(output_dir, split, cls_name, filename)
-            save_image(save_tensors[i], save_path)
-            img_counter += 1
+    return running_loss / total, clean_correct / total, adv_correct / total
 
-    print(f"\n--- Results on {split} (eps={eps:.4f}) ---")
-    print(f"Clean Accuracy:       {clean_correct / total:.4f}")
-    print(f"Adversarial Accuracy: {adv_correct / total:.4f}")
-    print(f"Saved {img_counter} poisoned images to {os.path.join(output_dir, split)}")
+
+def validate_robust(model, loader, criterion, device, eps=8 / 255):
+    model.eval()
+    clean_loss, clean_acc = validate(model, loader, criterion, device)
+
+    adv_correct = 0
+    total = 0
+    for images, labels in tqdm(loader, desc="Validating Adv", leave=False):
+        images = images.to(device)
+        labels = labels.float().unsqueeze(1).to(device)
+
+        adv_images = ifgsm_attack(model, images, labels, eps=eps, alpha=2 / 255, steps=10)
+
+        with torch.no_grad():
+            outputs = model(adv_images)
+            preds = (torch.sigmoid(outputs) >= 0.5).float()
+            adv_correct += (preds == labels).sum().item()
+            total += labels.size(0)
+
+    return clean_loss, clean_acc, adv_correct / total
+
+
+def main():
+    DATA_DIR = "./data/archive/rvf10k"
+    BASELINE_PATH = "checkpoints/best_resnet_deepfake.pth"
+    SAVE_PATH = "checkpoints/robust_resnet_deepfake.pth"
+    BATCH_SIZE = 32
+    EPOCHS = 6
+    TARGET_EPS = 8 / 255
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Adversarial Fine-Tuning on device: {device}")
+
+    train_loader, val_loader = get_dataloaders(
+        data_dir=DATA_DIR, batch_size=BATCH_SIZE, num_workers=4
+    )
+
+    # Load the trained 98.87% baseline detector
+    model = build_resnet_detector(pretrained=False, freeze_backbone=False).to(device)
+    model.load_state_dict(torch.load(BASELINE_PATH, map_location=device))
+
+    criterion = nn.BCEWithLogitsLoss()
+
+    # Differential learning rate: gentle on backbone, faster on classification head
+    fc_params = list(model.fc.parameters())
+    fc_ids = set(map(id, fc_params))
+    backbone_params = [p for p in model.parameters() if id(p) not in fc_ids]
+
+    optimizer = torch.optim.SGD(
+        [
+            {"params": backbone_params, "lr": 1e-4},
+            {"params": fc_params, "lr": 1e-3},
+        ],
+        momentum=0.9,
+        weight_decay=1e-4,
+    )
+
+    _, init_clean, init_adv = validate_robust(model, val_loader, criterion, device, eps=TARGET_EPS)
+    print(f"Baseline Check -> Val Clean: {init_clean:.4f} | Val Adv (8/255): {init_adv:.4f}")
+
+    os.makedirs(os.path.dirname(SAVE_PATH), exist_ok=True)
+    best_robust_score = 0.0
+    eps_schedule = [2 / 255, 4 / 255, 6 / 255, 8 / 255, 8 / 255, 8 / 255]
+
+    for epoch in range(1, EPOCHS + 1):
+        current_eps = eps_schedule[epoch - 1]
+        train_loss, tr_clean_acc, tr_adv_acc = train_one_epoch_adversarial(
+            model, train_loader, criterion, optimizer, device, eps=current_eps
+        )
+        val_loss, val_clean_acc, val_adv_acc = validate_robust(
+            model, val_loader, criterion, device, eps=TARGET_EPS
+        )
+
+        robust_score = 0.5 * (val_clean_acc + val_adv_acc)
+        print(
+            f"Epoch [{epoch}/{EPOCHS}] (train_eps={current_eps*255:.0f}/255) | Loss: {train_loss:.4f} | "
+            f"Train Clean/Adv: {tr_clean_acc:.4f}/{tr_adv_acc:.4f} | "
+            f"Val Clean/Adv (8/255): {val_clean_acc:.4f}/{val_adv_acc:.4f}"
+        )
+
+        if epoch >= 4 and robust_score > best_robust_score:
+            best_robust_score = robust_score
+            torch.save(model.state_dict(), SAVE_PATH)
+            print(f"--> Saved new robust model (Val Clean: {val_clean_acc:.4f}, Val Adv: {val_adv_acc:.4f})")
 
 
 if __name__ == "__main__":
-    # Generate poisoned validation set first to benchmark vulnerability
-    generate_dataset(split="valid", eps=8 / 255)
-    # Uncomment below if you also want a static poisoned training folder:
-    # generate_dataset(split="train", eps=8 / 255)
+    main()
